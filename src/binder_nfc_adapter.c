@@ -81,6 +81,9 @@ struct binder_nfc_adapter {
     gboolean need_power;
     gboolean power_on;
     gboolean power_switch_pending;
+    /* Power-on is reported once coreInitialized and prediscover are done */
+    gboolean power_notify_pending;
+    gboolean power_notify_requested;
     gulong pending_tx;
     BinderNfcAdapterFunc open_cplt;
     BinderNfcAdapterFunc close_cplt;
@@ -224,19 +227,52 @@ binder_nfc_adapter_set_power(
 {
     NciCore* nci = self->adapter.nci;
 
-    if (self->power_switch_pending) {
+    if (self->power_switch_pending || self->power_on != on) {
+        const gboolean requested = self->power_switch_pending;
+
         self->power_switch_pending = FALSE;
-        self->power_on = on;
         if (on) {
+            /*
+             * Report the power-on only after coreInitialized and
+             * prediscover (binder_nfc_adapter_prediscover_complete).
+             * Once the adapter is reported powered, a mode request
+             * switches the NCI state machine to RFST_DISCOVERY right
+             * away, so it never rests in RFST_IDLE, and the HAL never
+             * gets coreInitialized. NXP's HAL then never sends its
+             * configuration, and the controller rejects RF_DISCOVER_CMD.
+             *
+             * And restart the state machine before power_on is set: on
+             * a reopen it is still in RFST_IDLE from the last session,
+             * and a state check in between would call coreInitialized
+             * before this session's CORE_RESET and CORE_INIT (the HAL's
+             * configuration traffic then gets in the way of the reset).
+             */
+            self->power_notify_pending = TRUE;
+            self->power_notify_requested = requested;
             nci_core_restart(nci);
+            self->power_on = TRUE;
+        } else {
+            const gboolean was_pending = self->power_notify_pending;
+
+            self->power_on = FALSE;
+            self->power_notify_pending = FALSE;
+            if (!was_pending || requested) {
+                nfc_adapter_power_notify(NFC_ADAPTER(self), FALSE,
+                    requested);
+            }
         }
-        nfc_adapter_power_notify(NFC_ADAPTER(self), on, TRUE);
-    } else if (self->power_on != on) {
-        self->power_on = on;
-        if (on) {
-            nci_core_restart(nci);
-        }
-        nfc_adapter_power_notify(NFC_ADAPTER(self), on, FALSE);
+    }
+}
+
+static
+void
+binder_nfc_adapter_power_notify_pending(
+    BinderNfcAdapter* self)
+{
+    if (self->power_notify_pending) {
+        self->power_notify_pending = FALSE;
+        nfc_adapter_power_notify(NFC_ADAPTER(self), TRUE,
+            self->power_notify_requested);
     }
 }
 
@@ -445,6 +481,7 @@ binder_nfc_adapter_prediscover_complete(
     GDEBUG("PREDISCOVER %s", ok ? "ok" : "failed (that's ok)");
     self->pending_tx = 0;
     nci_core_set_state(nci, NCI_RFST_DISCOVERY);
+    binder_nfc_adapter_power_notify_pending(self);
     binder_nfc_adapter_state_check(self);
 }
 
