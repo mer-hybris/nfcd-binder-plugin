@@ -1,4 +1,5 @@
 /*
+ * Copyright (C) 2026 Jolla Mobile Ltd
  * Copyright (C) 2025 Slava Monich <slava@monich.com>
  *
  * You may use this file under the terms of the BSD license as follows:
@@ -41,9 +42,17 @@
 
 #include <gbinder.h>
 
+typedef enum close_state {
+    CLOSE_STATE_NONE = 0,
+    CLOSE_STATE_EVT = 0x01,
+    CLOSE_STATE_CALL = 0x02,
+    CLOSE_STATE_DONE = 0x03
+} CLOSE_STATE;
+
 typedef BinderNfcApiClass BinderNfcApiHidlClass;
 typedef struct binder_nfc_api_hidl {
     BinderNfcApi parent;
+    CLOSE_STATE close_state;
     GBinderLocalObject* callback;
 } BinderNfcApiHidl;
 
@@ -57,7 +66,7 @@ G_DEFINE_TYPE(BinderNfcApiHidl, binder_nfc_api_hidl, PARENT_TYPE)
 
 /* android.hardware.nfc@1.0::INfc */
 typedef enum binder_nfc_hidl_req {
-    BINDER_NFC_HIDL_REQ_OPEN = 1,          /*  open */
+    BINDER_NFC_HIDL_REQ_OPEN = 1,          /* open */
     BINDER_NFC_HIDL_REQ_WRITE,             /* write */
     BINDER_NFC_HIDL_REQ_CORE_INITIALIZED,  /* coreInitialized */
     BINDER_NFC_HIDL_REQ_PREDISCOVER,       /* prediscover */
@@ -70,23 +79,36 @@ typedef enum binder_nfc_hidl_req {
 #define BINDER_NFC_HIDL_CALLBACK_IFACE \
     BINDER_NFC_HIDL_IFACE_("INfcClientCallback")
 typedef enum binder_nfc_hidl_callback_req {
-    BINDER_NFC_HIDL_CALLBACK_REQ_SEND_EVENT =  1, /* sendEvent */
+    BINDER_NFC_HIDL_CALLBACK_REQ_SEND_EVENT = 1,  /* sendEvent */
     BINDER_NFC_HIDL_CALLBACK_REQ_SEND_DATA        /* sendData */
 } BINDER_NFC_HIDL_CALLBACK_REQ;
 
-#define BINDER_NFC_HIDL_EVENTS(e) \
-    e(OPEN_CPLT) \
-    e(CLOSE_CPLT) \
-    e(POST_INIT_CPLT) \
-    e(PRE_DISCOVER_CPLT) \
-    e(REQUEST_CONTROL) \
-    e(RELEASE_CONTROL) \
-    e(ERROR)
+#define BINDER_NFC_HIDL_EVENTS_HANDLED(e) \
+    e(OPEN_CPLT,0) \
+    e(CLOSE_CPLT,1) \
+    e(POST_INIT_CPLT,2) \
+    e(PRE_DISCOVER_CPLT,3) \
+    e(ERROR,6)
 
+#define BINDER_NFC_HIDL_EVENTS_UNHANDLED(e) \
+    e(REQUEST_CONTROL,4) \
+    e(RELEASE_CONTROL,5)
+
+/* NfcEvent */
 enum binder_nfc_api_hidl_event {
-    #define NFC_HIDL_EVT(x) NFC_HIDL_EVT_##x,
-    BINDER_NFC_HIDL_EVENTS(NFC_HIDL_EVT)
+    #define NFC_HIDL_EVT(x,v) NFC_HIDL_EVT_##x = v,
+    BINDER_NFC_HIDL_EVENTS_HANDLED(NFC_HIDL_EVT)
+    BINDER_NFC_HIDL_EVENTS_UNHANDLED(NFC_HIDL_EVT)
     #undef NFC_HIDL_EVT
+};
+
+/* NfcStatus */
+enum binder_nfc_api_hidl_status {
+    BINDER_NFC_HIDL_STATUS_OK = 0,
+    BINDER_NFC_HIDL_STATUS_FAILED = 1,
+    BINDER_NFC_HIDL_STATUS_ERR_TRANSPORT = 2,
+    BINDER_NFC_HIDL_STATUS_ERR_CMD_TIMEOUT = 3,
+    BINDER_NFC_HIDL_STATUS_REFUSED = 4
 };
 
 /*==========================================================================*
@@ -111,6 +133,28 @@ binder_nfc_api_hidl_new(
  *==========================================================================*/
 
 static
+void
+binder_nfc_api_hidl_close_done(
+    BinderNfcApiHidl* self)
+{
+    /* We can release our local object now */
+    gbinder_local_object_drop(self->callback);
+    self->callback = NULL;
+}
+
+static
+void
+binder_nfc_api_hidl_close_state_update(
+    BinderNfcApiHidl* self,
+    CLOSE_STATE flag)
+{
+    self->close_state |= flag;
+    if (self->close_state == CLOSE_STATE_DONE) {
+        binder_nfc_api_hidl_close_done(self);
+    }
+}
+
+static
 int
 binder_nfc_api_hidl_handle_event(
     BinderNfcApiHidl* self,
@@ -122,36 +166,32 @@ binder_nfc_api_hidl_handle_event(
         gbinder_reader_read_uint32(reader, &status) &&
         gbinder_reader_at_end(reader)) {
         BinderNfcApi* api = &self->parent;
+        gboolean success = (status == BINDER_NFC_HIDL_STATUS_OK);
 
-#if GUTIL_LOG_DEBUG
-        if (GLOG_ENABLED(GLOG_LEVEL_DEBUG)) {
-            switch (event) {
-            #define DUMP_HIDL_EVT(x) \
-            case  NFC_HIDL_EVT_##x: GDEBUG("> " #x); break;
-            BINDER_NFC_HIDL_EVENTS(DUMP_HIDL_EVT)
-            #undef DUMP_HIDL_EVT
-            default:
-                GDEBUG("> event %u", event);
-                break;
-            }
+        if (event == NFC_HIDL_EVT_CLOSE_CPLT) {
+            binder_nfc_api_hidl_close_state_update(self, CLOSE_STATE_EVT);
         }
-#endif /* GUTIL_LOG_DEBUG */
 
         switch (event) {
-        case NFC_HIDL_EVT_OPEN_CPLT:
-            binder_nfc_api_emit_event(api, BINDER_NFC_EVENT_OPEN_CPLT);
-            break;
-        case NFC_HIDL_EVT_CLOSE_CPLT:
-            binder_nfc_api_emit_event(api, BINDER_NFC_EVENT_CLOSE_CPLT);
-            break;
-        default:
-            break;
+        #define HANDLE_EVENT(x,v) case NFC_HIDL_EVT_##x: \
+            GDEBUG("> " #x " %d", status); \
+            binder_nfc_api_emit_event(api, BINDER_NFC_EVENT_##x, success); \
+            return GBINDER_STATUS_OK;
+        #define REFUSE_EVENT(x,v) case NFC_HIDL_EVT_##x: \
+            GDEBUG("> " #x "(unhandled) %d", status); \
+            return GBINDER_STATUS_FAILED;
+        BINDER_NFC_HIDL_EVENTS_HANDLED(HANDLE_EVENT)
+        BINDER_NFC_HIDL_EVENTS_UNHANDLED(REFUSE_EVENT)
+        #undef HANDLE_EVENT
+        #undef REFUSE_EVENT
         }
-        return GBINDER_STATUS_OK;
+
+        /* Unexpected event */
+        GDEBUG("> event %u", event);
     } else {
         GWARN("Failed to parse INfcClientCallback::sendEvent payload");
-        return GBINDER_STATUS_FAILED;
     }
+    return GBINDER_STATUS_FAILED;
 }
 
 static
@@ -212,6 +252,23 @@ binder_nfc_api_hidl_callback_handler(
 }
 
 static
+gboolean
+binder_nfc_api_hidl_reply_ok(
+    GBinderRemoteReply* reply,
+    int status)
+{
+    int result;
+    GBinderReader reader;
+
+    gbinder_remote_reply_init_reader(reply, &reader);
+
+    /* First int32 is the HIDL exception status. Second is the NfcStatus. */
+    return status == GBINDER_STATUS_OK &&
+        gbinder_reader_read_int32(&reader, &result) && result == 0 &&
+        gbinder_reader_read_int32(&reader, &result) && result == 0;
+}
+
+static
 void
 binder_nfc_api_hidl_complete(
     GBinderClient* client,
@@ -219,13 +276,27 @@ binder_nfc_api_hidl_complete(
     int status,
     void* call)
 {
-    int result = -1;
-
     /* Generic completion */
     binder_nfc_api_call_complete(call,
-        status == GBINDER_STATUS_OK &&
-        gbinder_remote_reply_read_int32(reply, &result) &&
-        result == 0);
+        binder_nfc_api_hidl_reply_ok(reply, status));
+}
+
+static
+void
+binder_nfc_api_hidl_write_complete(
+    GBinderClient* client,
+    GBinderRemoteReply* reply,
+    int status,
+    void* call)
+{
+    int result;
+
+    /*
+     * First int32 is the HIDL exception status. Second is the number of
+     * bytes written (which is currently ignored).
+     */
+    binder_nfc_api_call_complete(call, status == GBINDER_STATUS_OK &&
+        gbinder_remote_reply_read_int32(reply, &result) && result == 0);
 }
 
 static
@@ -256,11 +327,15 @@ binder_nfc_api_hidl_close_complete(
 {
     BinderNfcApiCall* call = user_data;
     BinderNfcApiHidl* self = THIS(call->api);
+    gboolean ok = binder_nfc_api_hidl_reply_ok(reply, status);
 
-    /* We can release our local object now */
-    gbinder_local_object_drop(self->callback);
-    self->callback = NULL;
-    binder_nfc_api_hidl_complete(client, reply, status, call);
+    if (ok) {
+        binder_nfc_api_hidl_close_state_update(self, CLOSE_STATE_CALL);
+    } else {
+        binder_nfc_api_hidl_close_done(self);
+    }
+
+    binder_nfc_api_call_complete(call, ok);
 }
 
 /*==========================================================================*
@@ -286,6 +361,7 @@ binder_nfc_api_hidl_open(
             binder_nfc_api_hidl_callback_handler, self);
     }
 
+    /* open(INfcClientCallback clientCallback) generates (NfcStatus status); */
     gbinder_local_request_append_local_object(req, self->callback);
 
     /* binder_nfc_api_hidl_call unrefs the request */
@@ -302,6 +378,7 @@ binder_nfc_api_hidl_close(
     GDestroyNotify destroy,
     gpointer user_data)
 {
+    THIS(api)->close_state = CLOSE_STATE_NONE;
     return gbinder_client_transact(api->client,
         BINDER_NFC_HIDL_REQ_CLOSE, 0, NULL,
         binder_nfc_api_hidl_close_complete,
@@ -311,15 +388,41 @@ binder_nfc_api_hidl_close(
 
 static
 gulong
-binder_nfc_api_hidl_core_initialized(
+binder_nfc_api_hidl_power_cycle(
     BinderNfcApi* api,
     BinderNfcApiCompleteFunc complete,
     GDestroyNotify destroy,
     gpointer user_data)
 {
     return binder_nfc_api_hidl_call(api,
-        BINDER_NFC_HIDL_REQ_CORE_INITIALIZED, NULL,
+        BINDER_NFC_HIDL_REQ_POWER_CYCLE, NULL,
         complete, destroy, user_data);
+}
+
+static
+gulong
+binder_nfc_api_hidl_core_initialized(
+    BinderNfcApi* api,
+    GBytes* core_init_rsp, /* Includes the NCI packet header */
+    BinderNfcApiCompleteFunc complete,
+    GDestroyNotify destroy,
+    gpointer user_data)
+{
+    GBinderLocalRequest* req = gbinder_client_new_request(api->client);
+    GBinderWriter writer;
+    gulong id;
+
+    /* coreInitialized(NfcData data) generates (NfcStatus status); */
+    gbinder_local_request_init_writer(req, &writer);
+    gbinder_writer_append_hidl_vec_bytes(&writer, core_init_rsp);
+
+    id = gbinder_client_transact(api->client,
+        BINDER_NFC_HIDL_REQ_CORE_INITIALIZED, 0, req,
+        binder_nfc_api_hidl_complete, binder_nfc_api_call_destroy,
+        binder_nfc_api_call_new(api, complete, destroy, user_data));
+
+    gbinder_local_request_unref(req);
+    return id;
 }
 
 static
@@ -347,14 +450,26 @@ binder_nfc_api_hidl_write(
 {
     GBinderLocalRequest* req = gbinder_client_new_request(api->client);
     GBinderWriter writer;
+    gulong id;
 
+    /* write(NfcData data) generates (uint32_t retval); */
     gbinder_local_request_init_writer(req, &writer);
     gbinder_writer_append_hidl_vec(&writer, data, len, 1);
 
-    /* binder_nfc_api_hidl_call unrefs the request */
-    return binder_nfc_api_hidl_call(api,
-        BINDER_NFC_HIDL_REQ_WRITE, req,
-        complete, destroy, user_data);
+    id = gbinder_client_transact(api->client, BINDER_NFC_HIDL_REQ_WRITE, 0,
+        req, binder_nfc_api_hidl_write_complete, binder_nfc_api_call_destroy,
+        binder_nfc_api_call_new(api, complete, destroy, user_data));
+
+    gbinder_local_request_unref(req);
+    return id;
+}
+
+static
+gboolean
+binder_nfc_api_hidl_is_closed(
+    BinderNfcApi* api)
+{
+    return !THIS(api)->callback;
 }
 
 /*==========================================================================*
@@ -366,6 +481,15 @@ void
 binder_nfc_api_hidl_init(
     BinderNfcApiHidl* self)
 {
+    BINDER_NFC_EVENT* e = self->parent.wait_events;
+
+    /*
+     * HIDL HALs (at least those that have been tested) never send
+     * PRE_DISCOVER_CPLT, don't wait for it.
+     */
+    e[BINDER_NFC_WAIT_EVENT_OPEN_CPLT] = BINDER_NFC_EVENT_OPEN_CPLT;
+    e[BINDER_NFC_WAIT_EVENT_CLOSE_CPLT] = BINDER_NFC_EVENT_CLOSE_CPLT;
+    e[BINDER_NFC_WAIT_EVENT_POST_INIT_CPLT] = BINDER_NFC_EVENT_POST_INIT_CPLT;
 }
 
 static
@@ -386,9 +510,11 @@ binder_nfc_api_hidl_class_init(
 {
     klass->open = binder_nfc_api_hidl_open;
     klass->close = binder_nfc_api_hidl_close;
+    klass->power_cycle = binder_nfc_api_hidl_power_cycle;
     klass->core_initialized = binder_nfc_api_hidl_core_initialized;
     klass->prediscover = binder_nfc_api_hidl_prediscover;
     klass->write = binder_nfc_api_hidl_write;
+    klass->is_closed = binder_nfc_api_hidl_is_closed;
     G_OBJECT_CLASS(klass)->finalize = binder_nfc_api_hidl_finalize;
 }
 
