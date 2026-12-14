@@ -1,4 +1,5 @@
 /*
+ * Copyright (C) 2026 Jolla Mobile Ltd
  * Copyright (C) 2025 Slava Monich <slava@monich.com>
  *
  * You may use this file under the terms of the BSD license as follows:
@@ -41,20 +42,18 @@
 
 #include "binder_nfc_api.h"
 
-typedef
-gulong
-(*BinderNfcApiApiFunc)(
-    BinderNfcApi* api,
-    BinderNfcApiCompleteFunc complete,
-    GDestroyNotify destroy,
-    gpointer user_data);
-
 typedef struct binder_nfc_api_class {
     GObjectClass parent;
-    BinderNfcApiApiFunc open;
-    BinderNfcApiApiFunc close;
-    BinderNfcApiApiFunc core_initialized;
-    BinderNfcApiApiFunc prediscover;
+    BinderNfcApiFunc open;
+    BinderNfcApiFunc close;
+    BinderNfcApiFunc power_cycle;
+    gulong (*core_initialized)(
+        BinderNfcApi* api,
+        GBytes* core_init_rsp, /* Includes the NCI packet header */
+        BinderNfcApiCompleteFunc complete,
+        GDestroyNotify destroy,
+        gpointer user_data);
+    BinderNfcApiFunc prediscover;
     gulong (*write)(
         BinderNfcApi* api,
         const void* data,
@@ -67,7 +66,7 @@ typedef struct binder_nfc_api_class {
 #define BINDER_NFC_TYPE_API binder_nfc_api_get_type()
 #define BINDER_NFC_API(obj) G_TYPE_CHECK_INSTANCE_CAST(obj, \
         BINDER_NFC_TYPE_API, BinderNfcApi)
-#define BINDER_NFC_API_CLASS(klass) G_TYPE_CHECK_CLASS_CAST((klass), \
+#define BINDER_NFC_API_CLASS(klass) G_TYPE_CHECK_CLASS_CAST(klass, \
         BINDER_NFC_TYPE_API, BinderNfcApiClass)
 
 GType BINDER_NFC_TYPE_API G_GNUC_INTERNAL;
@@ -80,9 +79,22 @@ binder_nfc_api_init_base(
     G_GNUC_INTERNAL;
 
 void
+binder_nfc_api_update_open_state(
+    BinderNfcApi* api,
+    BINDER_NFC_CALL_STATE flag)
+    G_GNUC_INTERNAL;
+
+void
+binder_nfc_api_update_close_state(
+    BinderNfcApi* api,
+    BINDER_NFC_CALL_STATE flag)
+    G_GNUC_INTERNAL;
+
+void
 binder_nfc_api_emit_event(
     BinderNfcApi* api,
-    BINDER_NFC_EVENT event)
+    BINDER_NFC_EVENT event,
+    gboolean success)
     G_GNUC_INTERNAL;
 
 void
@@ -108,6 +120,11 @@ void
 binder_nfc_api_call_complete(
     BinderNfcApiCall* call,
     gboolean ok)
+    G_GNUC_INTERNAL;
+
+void
+binder_nfc_api_call_drop(
+    BinderNfcApiCall* call)
     G_GNUC_INTERNAL;
 
 void
