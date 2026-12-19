@@ -7,13 +7,15 @@ License: BSD
 URL: https://github.com/mer-hybris/nfcd-binder-plugin
 Source: %{name}-%{version}.tar.bz2
 
-%define libgbinder_version 1.0.40
+%define libgbinder_version 1.1.57
+%define libncicore_version 1.2.0
+%define libnciplugin_version 1.2.4
 %define nfcd_version 1.0.20
 
 BuildRequires: pkgconfig
-BuildRequires: pkgconfig(libncicore)
-BuildRequires: pkgconfig(libnciplugin)
 BuildRequires: pkgconfig(libgbinder) >= %{libgbinder_version}
+BuildRequires: pkgconfig(libncicore) >= %{libncicore_version}
+BuildRequires: pkgconfig(libnciplugin) >= %{libnciplugin_version}
 BuildRequires: pkgconfig(nfcd-plugin) >= %{nfcd_version}
 
 # license macro requires rpm >= 4.11
@@ -24,6 +26,8 @@ BuildRequires: pkgconfig(rpm)
 %{!?make_build:%define make_build make %{_smp_mflags}}
 
 Requires: libgbinder >= %{libgbinder_version}
+Requires: libncicore >= %{libncicore_version}
+Requires: libnciplugin >= %{libnciplugin_version}
 Requires: nfcd >= %{nfcd_version}
 
 %define plugin_dir %{_libdir}/nfcd/plugins

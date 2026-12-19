@@ -1,4 +1,5 @@
 /*
+ * Copyright (C) 2026 Jolla Mobile Ltd
  * Copyright (C) 2025 Slava Monich <slava@monich.com>
  *
  * You may use this file under the terms of the BSD license as follows:
@@ -174,13 +175,14 @@ binder_nfc_api_close(
 gulong
 binder_nfc_api_core_initialized(
     BinderNfcApi* self,
+    GBytes* core_init_rsp, /* Includes the NCI packet header */
     BinderNfcApiCompleteFunc complete,
     GDestroyNotify destroy,
     gpointer user_data)
 {
     if (G_LIKELY(self)) {
-        gulong id = GET_THIS_CLASS(self)->core_initialized(self, complete,
-            destroy, user_data);
+        gulong id = GET_THIS_CLASS(self)->core_initialized(self, core_init_rsp,
+            complete, destroy, user_data);
 
         if (id) {
             return id;
@@ -198,6 +200,24 @@ binder_nfc_api_prediscover(
 {
     if (G_LIKELY(self)) {
         gulong id = GET_THIS_CLASS(self)->prediscover(self, complete,
+            destroy, user_data);
+
+        if (id) {
+            return id;
+        }
+    }
+    return binder_nfc_api_fail(self, destroy, user_data);
+}
+
+gulong
+binder_nfc_api_power_cycle(
+    BinderNfcApi* self,
+    BinderNfcApiCompleteFunc complete,
+    GDestroyNotify destroy,
+    gpointer user_data)
+{
+    if (G_LIKELY(self)) {
+        gulong id = GET_THIS_CLASS(self)->power_cycle(self, complete,
             destroy, user_data);
 
         if (id) {
@@ -250,6 +270,13 @@ binder_nfc_api_add_data_handler(
         SIGNAL_DATA_NAME, G_CALLBACK(func), user_data) : 0;
 }
 
+gboolean
+binder_nfc_api_is_closed(
+    BinderNfcApi* self)
+{
+    return G_LIKELY(self) && GET_THIS_CLASS(self)->is_closed(self);
+}
+
 /*==========================================================================*
  * Internal API for derived classes
  *==========================================================================*/
@@ -267,9 +294,11 @@ binder_nfc_api_init_base(
 void
 binder_nfc_api_emit_event(
     BinderNfcApi* self,
-    BINDER_NFC_EVENT event)
+    BINDER_NFC_EVENT event,
+    gboolean success)
 {
-    g_signal_emit(self, binder_nfc_api_signals[SIGNAL_EVENT], event, event);
+    g_signal_emit(self, binder_nfc_api_signals
+        [SIGNAL_EVENT], event, event, success);
 }
 
 void
@@ -278,7 +307,8 @@ binder_nfc_api_emit_data(
     const void* data,
     gsize size)
 {
-    g_signal_emit(self, binder_nfc_api_signals[SIGNAL_DATA], 0, data, size);
+    g_signal_emit(self, binder_nfc_api_signals
+        [SIGNAL_DATA], 0, data, size);
 }
 
 /*==========================================================================*
@@ -289,6 +319,18 @@ static
 gulong
 binder_nfc_api_not_implemented(
     BinderNfcApi* self,
+    BinderNfcApiCompleteFunc complete,
+    GDestroyNotify destroy,
+    gpointer user_data)
+{
+    return 0;
+}
+
+static
+gulong
+binder_nfc_api_core_initialized_not_implemented(
+    BinderNfcApi* api,
+    GBytes* core_init_rsp,
     BinderNfcApiCompleteFunc complete,
     GDestroyNotify destroy,
     gpointer user_data)
@@ -341,7 +383,7 @@ binder_nfc_api_class_init(
 
     klass->open = binder_nfc_api_not_implemented;
     klass->close = binder_nfc_api_not_implemented;
-    klass->core_initialized = binder_nfc_api_not_implemented;
+    klass->core_initialized = binder_nfc_api_core_initialized_not_implemented;
     klass->prediscover = binder_nfc_api_not_implemented;
     klass->write = binder_nfc_api_write_not_implemented;
     G_OBJECT_CLASS(klass)->finalize = binder_nfc_api_finalize;
@@ -349,7 +391,7 @@ binder_nfc_api_class_init(
     binder_nfc_api_signals[SIGNAL_EVENT] =
         g_signal_new(SIGNAL_EVENT_NAME, type,
             G_SIGNAL_RUN_FIRST | G_SIGNAL_DETAILED, 0, NULL, NULL, NULL,
-            G_TYPE_NONE, 1, G_TYPE_INT);
+            G_TYPE_NONE, 2, G_TYPE_INT, G_TYPE_BOOLEAN);
     binder_nfc_api_signals[SIGNAL_DATA] =
         g_signal_new(SIGNAL_DATA_NAME, type,
             G_SIGNAL_RUN_FIRST, 0, NULL, NULL, NULL,

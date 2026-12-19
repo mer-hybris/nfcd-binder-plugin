@@ -1,4 +1,5 @@
 /*
+ * Copyright (C) 2026 Jolla Mobile Ltd
  * Copyright (C) 2018-2026 Slava Monich <slava@monich.com>
  * Copyright (C) 2018-2021 Jolla Ltd.
  *
@@ -59,16 +60,23 @@ GLogModule binder_hexdump_log = {
     .flags = GLOG_FLAG_HIDE_NAME
 };
 
+enum {
+    CORE_EVENT_CURRENT_STATE,
+    CORE_EVENT_NEXT_STATE,
+    CORE_EVENT_BUSY,
+    CORE_EVENT_INITIALIZED,
+    CORE_EVENT_PREDISCOVER,
+    CORE_EVENT_COUNT
+};
+
 typedef struct binder_nfc_adapter BinderNfcAdapter;
 typedef NciAdapterClass BinderNfcAdapterClass;
 
-typedef
-void
-(*BinderNfcAdapterFunc)(
-    BinderNfcAdapter* self);
+typedef struct binder_nfc_adapter_op BinderNfcAdapterOp;
+typedef struct binder_nfc_adapter_op_type BinderNfcAdapterOpType;
 
 struct binder_nfc_adapter {
-    NciAdapter adapter;
+    NciAdapter parent;
     BinderNfcApi* api;
     NciHalIo hal_io;
     NciHalClient* hal_client;
@@ -76,14 +84,13 @@ struct binder_nfc_adapter {
     gulong death_id;
     gulong event_id;
     gulong data_id;
-
-    gboolean core_initialized;
+    gulong nci_core_event_id[CORE_EVENT_COUNT];
+    BinderNfcAdapterOp* op;
+    GQueue opq;
+    gboolean need_power_cycle;
     gboolean need_power;
     gboolean power_on;
     gboolean power_switch_pending;
-    gulong pending_tx;
-    BinderNfcAdapterFunc open_cplt;
-    BinderNfcAdapterFunc close_cplt;
 };
 
 #define PARENT_CLASS binder_nfc_adapter_parent_class
@@ -103,15 +110,51 @@ enum binder_nfc_adapter_signal {
 
 static guint binder_nfc_adapter_signals[SIGNAL_COUNT] = { 0 };
 
-static
-gboolean
-binder_nfc_adapter_close(
-    BinderNfcAdapter* self);
+typedef enum binder_nfc_adapter_op_flags {
+    OP_NO_FLAGS = 0,
+    OP_FLAG_TX_ERROR_OK = 0x01
+} OP_FLAGS;
+
+typedef enum op_event {
+    OP_EVENT_NONE,
+    OP_EVENT_SUCCESS,
+    OP_EVENT_ERROR
+} OP_EVENT;
+
+struct binder_nfc_adapter_op_type {
+    const char* name;
+    OP_FLAGS flags;
+    BINDER_NFC_WAIT_EVENT wait_event;
+    gboolean (*can_start)(BinderNfcAdapterOp* op);
+    gboolean (*can_postpone)(BinderNfcAdapterOp* op);
+    gulong (*start)(BinderNfcAdapterOp* op);
+    void (*done)(BinderNfcAdapterOp* op, gboolean success);
+    void (*free)(BinderNfcAdapterOp* op);
+};
+
+struct binder_nfc_adapter_op {
+    const BinderNfcAdapterOpType* type;
+    BinderNfcAdapter* adapter;
+    OP_EVENT event_state;
+    gulong tx;
+};
+
+typedef struct binder_nfc_adapter_op_core_initialized {
+    BinderNfcAdapterOp op;
+    NciCorePause* pause;
+    GBytes* core_init_rsp;
+} BinderNfcAdapterOpCoreInitialiazed;
+
+typedef struct binder_nfc_adapter_op_prediscover {
+    BinderNfcAdapterOp op;
+    NciCorePause* pause;
+} BinderNfcAdapterOpPreDiscover;
 
 static
 void
-binder_nfc_adapter_state_check(
-    BinderNfcAdapter* self);
+binder_nfc_adapter_set_power(
+    BinderNfcAdapter* self,
+    gboolean on);
 
 /*==========================================================================*
  *  Trace
@@ -167,6 +210,519 @@ binder_dump_data(
 #endif /* !DISABLE_HEXDUMP */
 
 /*==========================================================================*
+ *  Operations
+ *==========================================================================*/
+
+static
+void
+binder_nfc_adapter_op_init(
+    BinderNfcAdapterOp* op,
+    BinderNfcAdapter* adapter,
+    const BinderNfcAdapterOpType* type)
+{
+    op->adapter = adapter;
+    op->type = type;
+}
+
+static
+BinderNfcAdapterOp*
+binder_nfc_adapter_op_new(
+    BinderNfcAdapter* self,
+    const BinderNfcAdapterOpType* type)
+{
+    BinderNfcAdapterOp* op = g_slice_new0(BinderNfcAdapterOp);
+
+    binder_nfc_adapter_op_init(op, self, type);
+    return op;
+}
+
+static
+void
+binder_nfc_adapter_op_free(
+    BinderNfcAdapterOp* op)
+{
+    if (op) {
+        op->type->free(op);
+    }
+}
+
+static
+void
+binder_nfc_adapter_op_free_cb(
+    gpointer op,
+    gpointer user_data)
+{
+    binder_nfc_adapter_op_free(op);
+}
+
+static
+void
+binder_nfc_adapter_opq_clear(
+   BinderNfcAdapter* self)
+{
+    g_queue_foreach(&self->opq, binder_nfc_adapter_op_free_cb, NULL);
+    g_queue_clear(&self->opq);
+}
+
+static
+void
+binder_nfc_adapter_op_cleanup(
+    BinderNfcAdapterOp* op)
+{
+    /* Clean up common part of BinderNfcAdapterOp */
+    gbinder_client_cancel(op->adapter->api->client, op->tx);
+}
+
+static
+void
+binder_nfc_adapter_request_power_cycle(
+    BinderNfcAdapter* self)
+{
+    if (!self->need_power_cycle) {
+        self->need_power_cycle = TRUE;
+        GDEBUG("Need power cycle");
+    }
+}
+
+static
+void
+binder_nfc_adapter_start_next_op(
+    BinderNfcAdapter* self)
+{
+    if (!self->op) {
+        while (!g_queue_is_empty(&self->opq)) {
+            BinderNfcAdapterOp* op = g_queue_peek_head(&self->opq);
+
+            if (op->type->can_start(op)) {
+                op->tx = op->type->start(op);
+                if (op->tx) {
+                    GDEBUG("%s()", op->type->name);
+                    g_queue_pop_head(&self->opq);
+                    self->op = op;
+                    break;
+                } else {
+                    GWARN("%s() failed", op->type->name);
+                }
+            } else if (op->type->can_postpone(op)) {
+                /* Leave it in the queue */
+                break;
+            } else {
+                GDEBUG("%s() skipped", op->type->name);
+            }
+            g_queue_pop_head(&self->opq);
+            if (op->type->done) {
+                op->type->done(op, FALSE);
+            }
+            op->type->free(op);
+        }
+    }
+}
+
+static
+void
+binder_nfc_adapter_op_done(
+    BinderNfcAdapterOp* op,
+    gboolean success)
+{
+    BinderNfcAdapter* self = op->adapter;
+
+    GASSERT(self->op == op);
+    self->op = NULL;
+    if (op->type->done) {
+        op->type->done(op, success);
+    }
+    GDEBUG("%s done", op->type->name);
+    binder_nfc_adapter_start_next_op(self);
+    op->type->free(op);
+}
+
+static
+void
+binder_nfc_adapter_op_tx_complete(
+    BinderNfcApi* api,
+    gboolean success,
+    void* user_data)
+{
+    BinderNfcAdapterOp* op = user_data;
+
+    op->tx = 0;
+    if (success) {
+        GDEBUG("%s() ok", op->type->name);
+        if (op->event_state != OP_EVENT_NONE ||
+            !api->wait_events[op->type->wait_event]) {
+            /* The event either has been received or isn't expected */
+            binder_nfc_adapter_op_done(op, op->event_state != OP_EVENT_ERROR);
+        }
+    } else {
+        if (op->type->flags & OP_FLAG_TX_ERROR_OK) {
+            GDEBUG("%s() failed (that's ok)", op->type->name);
+            binder_nfc_adapter_op_done(op, TRUE);
+        } else {
+            GERR("%s() failed", op->type->name);
+            binder_nfc_adapter_op_done(op, FALSE);
+        }
+    }
+}
+
+/* Reusable callbacks */
+
+static
+void
+binder_nfc_adapter_default_op_free(
+    BinderNfcAdapterOp* op)
+{
+    /* Good enough for a plain BinderNfcAdapterOp */
+    binder_nfc_adapter_op_cleanup(op);
+    gutil_slice_free(op);
+}
+
+static
+void
+binder_nfc_adapter_default_op_done(
+    BinderNfcAdapterOp* op,
+    gboolean success)
+{
+    if (!success) {
+        binder_nfc_adapter_request_power_cycle(op->adapter);
+    }
+}
+
+static
+gboolean
+binder_nfc_adapter_op_always(
+    BinderNfcAdapterOp* op)
+{
+    return TRUE;
+}
+
+static
+gboolean
+binder_nfc_adapter_op_never(
+    BinderNfcAdapterOp* op)
+{
+    return TRUE;
+}
+
+/*==========================================================================*
+ *  PowerCycle operation
+ *==========================================================================*/
+
+static
+gboolean
+binder_nfc_adapter_power_cycle_op_can_start(
+    BinderNfcAdapterOp* op)
+{
+    return !binder_nfc_api_is_closed(op->adapter->api);
+}
+
+static
+gulong
+binder_nfc_adapter_power_cycle_op_start(
+    BinderNfcAdapterOp* op)
+{
+    return binder_nfc_api_power_cycle(op->adapter->api,
+        binder_nfc_adapter_op_tx_complete, NULL, op);
+}
+
+static
+void
+binder_nfc_adapter_power_cycle_op_done(
+    BinderNfcAdapterOp* op,
+    gboolean success)
+{
+    BinderNfcAdapter* self = op->adapter;
+
+    if (success) {
+        self->need_power_cycle = FALSE;
+    } else {
+        GWARN("Power cycle failed");
+    }
+    binder_nfc_adapter_set_power(self, TRUE);
+}
+
+static
+BinderNfcAdapterOp*
+binder_nfc_adapter_power_cycle_op_new(
+    BinderNfcAdapter* self)
+{
+    static const BinderNfcAdapterOpType power_cycle_op = {
+        "powerCycle",
+        OP_NO_FLAGS,
+        BINDER_NFC_WAIT_EVENT_OPEN_CPLT,
+        binder_nfc_adapter_power_cycle_op_can_start,
+        binder_nfc_adapter_op_never, /* postpone */
+        binder_nfc_adapter_power_cycle_op_start,
+        binder_nfc_adapter_power_cycle_op_done,
+        binder_nfc_adapter_default_op_free
+    };
+
+    return binder_nfc_adapter_op_new(self, &power_cycle_op);
+};
+
+/*==========================================================================*
+ *  Close operation
+ *==========================================================================*/
+
+static
+gboolean
+binder_nfc_adapter_close_op_can_start(
+    BinderNfcAdapterOp* op)
+{
+    if (!binder_nfc_api_is_closed(op->adapter->api)) {
+        NciCore* nci = op->adapter->parent.nci;
+
+        /*
+         * Make sure that the NCI state machine stays in the IDLE state
+         * while we are closing the adapter.
+         */
+        if (nci->current_state >= NCI_RFST_IDLE) {
+            nci_core_set_state(nci, NCI_RFST_IDLE);
+        }
+
+        /* Don't close during NCI transition */
+        if (nci->current_state <= NCI_RFST_IDLE &&
+            nci->next_state <= NCI_RFST_IDLE &&
+            !nci->busy) {
+            return TRUE;
+        }
+    }
+    return FALSE;
+}
+
+static
+gboolean
+binder_nfc_adapter_close_op_can_postpone(
+    BinderNfcAdapterOp* op)
+{
+    if (!binder_nfc_api_is_closed(op->adapter->api)) {
+        GDEBUG("Waiting for NCI state machine to become idle");
+        return TRUE;
+    }
+    return FALSE;
+}
+
+static
+gulong
+binder_nfc_adapter_close_op_start(
+    BinderNfcAdapterOp* op)
+{
+    return binder_nfc_api_close(op->adapter->api,
+        binder_nfc_adapter_op_tx_complete, NULL, op);
+}
+
+static
+void
+binder_nfc_adapter_close_op_done(
+    BinderNfcAdapterOp* op,
+    gboolean success)
+{
+    BinderNfcAdapter* self = op->adapter;
+
+    if (success) {
+        binder_nfc_adapter_opq_clear(self);
+    } else {
+        binder_nfc_adapter_request_power_cycle(self);
+    }
+    binder_nfc_adapter_set_power(self, FALSE);
+}
+
+static
+BinderNfcAdapterOp*
+binder_nfc_adapter_close_op_new(
+    BinderNfcAdapter* self)
+{
+    static const BinderNfcAdapterOpType close_op = {
+        "close",
+        OP_NO_FLAGS,
+        BINDER_NFC_WAIT_EVENT_CLOSE_CPLT,
+        binder_nfc_adapter_close_op_can_start,
+        binder_nfc_adapter_close_op_can_postpone,
+        binder_nfc_adapter_close_op_start,
+        binder_nfc_adapter_close_op_done,
+        binder_nfc_adapter_default_op_free
+    };
+
+    return binder_nfc_adapter_op_new(self, &close_op);
+}
+
+/*==========================================================================*
+ *  Open operation
+ *==========================================================================*/
+
+static
+gboolean
+binder_nfc_adapter_open_op_can_start(
+    BinderNfcAdapterOp* op)
+{
+    return binder_nfc_api_is_closed(op->adapter->api);
+}
+
+static
+gulong
+binder_nfc_adapter_open_op_start(
+    BinderNfcAdapterOp* op)
+{
+    return binder_nfc_api_open(op->adapter->api,
+        binder_nfc_adapter_op_tx_complete, NULL, op);
+}
+
+static
+void
+binder_nfc_adapter_open_op_done(
+    BinderNfcAdapterOp* op,
+    gboolean success)
+{
+    BinderNfcAdapter* self = op->adapter;
+
+    if (success) {
+        /* open is followed by power cycle, if requested */
+        if (self->need_power && self->need_power_cycle) {
+            /*
+             * Push the power cycle op to the head of the queue
+             * to make sure that it gets executed ASAP.
+             */
+            g_queue_push_head(&self->opq,
+                binder_nfc_adapter_power_cycle_op_new(self));
+        } else {
+            binder_nfc_adapter_set_power(self, TRUE);
+        }
+    } else {
+        binder_nfc_adapter_request_power_cycle(self);
+        g_queue_push_tail(&self->opq,
+            binder_nfc_adapter_close_op_new(self));
+    }
+}
+
+static
+BinderNfcAdapterOp*
+binder_nfc_adapter_open_op_new(
+    BinderNfcAdapter* self)
+{
+    static const BinderNfcAdapterOpType open_op = {
+        "open",
+        OP_NO_FLAGS,
+        BINDER_NFC_WAIT_EVENT_OPEN_CPLT,
+        binder_nfc_adapter_open_op_can_start,
+        binder_nfc_adapter_op_never, /* postpone */
+        binder_nfc_adapter_open_op_start,
+        binder_nfc_adapter_open_op_done,
+        binder_nfc_adapter_default_op_free
+    };
+
+    return binder_nfc_adapter_op_new(self, &open_op);
+}
+
+/*==========================================================================*
+ *  CoreInitialized operation
+ *==========================================================================*/
+
+static
+gulong
+binder_nfc_adapter_core_initialized_op_start(
+    BinderNfcAdapterOp* op)
+{
+    BinderNfcAdapterOpCoreInitialiazed* core_initialized =
+        G_CAST(op, BinderNfcAdapterOpCoreInitialiazed, op);
+
+    return binder_nfc_api_core_initialized(op->adapter->api,
+        core_initialized->core_init_rsp,
+        binder_nfc_adapter_op_tx_complete, NULL, op);
+}
+
+static
+void
+binder_nfc_adapter_core_initialized_op_free(
+    BinderNfcAdapterOp* op)
+{
+    BinderNfcAdapterOpCoreInitialiazed* core_initialized =
+        G_CAST(op, BinderNfcAdapterOpCoreInitialiazed, op);
+
+    binder_nfc_adapter_op_cleanup(&core_initialized->op);
+    nci_core_pause_unref(core_initialized->pause);
+    g_bytes_unref(core_initialized->core_init_rsp);
+    gutil_slice_free(core_initialized);
+}
+
+static
+BinderNfcAdapterOp*
+binder_nfc_adapter_core_initialized_op_new(
+    BinderNfcAdapter* self,
+    NciCorePause* pause,
+    GBytes* core_init_rsp)
+{
+    static const BinderNfcAdapterOpType core_initialized_op = {
+        "coreInitialized",
+        OP_FLAG_TX_ERROR_OK,
+        BINDER_NFC_WAIT_EVENT_POST_INIT_CPLT,
+        binder_nfc_adapter_op_always, /* start */
+        binder_nfc_adapter_op_never, /* postpone */
+        binder_nfc_adapter_core_initialized_op_start,
+        binder_nfc_adapter_default_op_done,
+        binder_nfc_adapter_core_initialized_op_free,
+    };
+
+    BinderNfcAdapterOpCoreInitialiazed* core_initialized =
+        g_slice_new0(BinderNfcAdapterOpCoreInitialiazed);
+
+    binder_nfc_adapter_op_init(&core_initialized->op, self,
+        &core_initialized_op);
+    core_initialized->pause = nci_core_pause_ref(pause);
+    core_initialized->core_init_rsp = g_bytes_ref(core_init_rsp);
+    return &core_initialized->op;
+}
+
+/*==========================================================================*
+ *  PreDiscover operation
+ *==========================================================================*/
+
+static
+gulong
+binder_nfc_adapter_prediscover_op_start(
+    BinderNfcAdapterOp* op)
+{
+    return binder_nfc_api_prediscover(op->adapter->api,
+        binder_nfc_adapter_op_tx_complete, NULL, op);
+}
+
+static
+void
+binder_nfc_adapter_prediscover_op_free(
+    BinderNfcAdapterOp* op)
+{
+    BinderNfcAdapterOpPreDiscover* prediscover =
+        G_CAST(op, BinderNfcAdapterOpPreDiscover, op);
+
+    binder_nfc_adapter_op_cleanup(&prediscover->op);
+    nci_core_pause_unref(prediscover->pause);
+    gutil_slice_free(prediscover);
+}
+
+static
+BinderNfcAdapterOp*
+binder_nfc_adapter_prediscover_op_new(
+    BinderNfcAdapter* self,
+    NciCorePause* pause)
+{
+    static const BinderNfcAdapterOpType prediscover_op = {
+        "preDiscover",
+        OP_FLAG_TX_ERROR_OK,
+        BINDER_NFC_WAIT_EVENT_PRE_DISCOVER_CPLT,
+        binder_nfc_adapter_op_always, /* start */
+        binder_nfc_adapter_op_never, /* postpone */
+        binder_nfc_adapter_prediscover_op_start,
+        binder_nfc_adapter_default_op_done,
+        binder_nfc_adapter_prediscover_op_free
+    };
+
+    BinderNfcAdapterOpPreDiscover* prediscover =
+        g_slice_new0(BinderNfcAdapterOpPreDiscover);
+
+    binder_nfc_adapter_op_init(&prediscover->op, self, &prediscover_op);
+    prediscover->pause = nci_core_pause_ref(pause);
+    return &prediscover->op;
+}
+
+/*==========================================================================*
  *  Implementation
  *==========================================================================*/
 
@@ -175,26 +731,23 @@ void
 binder_nfc_adapter_handle_event(
     BinderNfcApi* api,
     BINDER_NFC_EVENT event,
+    gboolean success,
     gpointer user_data)
 {
     BinderNfcAdapter* self = THIS(user_data);
-    BinderNfcAdapterFunc action = NULL;
 
-    switch (event) {
-    case BINDER_NFC_EVENT_OPEN_CPLT:
-        action = self->open_cplt;
-        self->open_cplt = NULL;
-        break;
-    case BINDER_NFC_EVENT_CLOSE_CPLT:
-        action = self->close_cplt;
-        self->close_cplt = NULL;
-        break;
-    default:
-        break;
-    }
+    if (event == BINDER_NFC_EVENT_ERROR) {
+        binder_nfc_adapter_request_power_cycle(self);
+    } else if (self->op) {
+        BinderNfcAdapterOp* op = self->op;
 
-    if (action) {
-        action(self);
+        if (event == api->wait_events[op->type->wait_event]) {
+            op->event_state = success ? OP_EVENT_SUCCESS : OP_EVENT_ERROR;
+            if (!op->tx) {
+                /* Transaction has already completed */
+                binder_nfc_adapter_op_done(op, success);
+            }
+        }
     }
 }
 
@@ -222,277 +775,34 @@ binder_nfc_adapter_set_power(
     BinderNfcAdapter* self,
     gboolean on)
 {
-    NciCore* nci = self->adapter.nci;
+    NciCore* nci = self->parent.nci;
+    gboolean was_requested, was_on = self->power_on;
 
-    if (self->power_switch_pending) {
+    self->power_on = on;
+    if (self->power_switch_pending && self->need_power == self->power_on) {
+        was_requested = TRUE;
         self->power_switch_pending = FALSE;
-        self->power_on = on;
-        if (on) {
-            nci_core_restart(nci);
-        }
-        nfc_adapter_power_notify(NFC_ADAPTER(self), on, TRUE);
-    } else if (self->power_on != on) {
-        self->power_on = on;
-        if (on) {
-            nci_core_restart(nci);
-        }
-        nfc_adapter_power_notify(NFC_ADAPTER(self), on, FALSE);
-    }
-}
-
-static
-gboolean
-binder_nfc_adapter_can_close(
-    BinderNfcAdapter* self)
-{
-    NciCore* nci = self->adapter.nci;
-
-    return (nci->current_state <= NCI_RFST_IDLE);
-}
-
-static
-void
-binder_nfc_adapter_open_done(
-    BinderNfcAdapter* self)
-{
-    GDEBUG("Power on");
-    binder_nfc_adapter_set_power(self, TRUE);
-}
-
-static
-void
-binder_nfc_adapter_open_cplt(
-    BinderNfcAdapter* self)
-{
-    if (!self->pending_tx) {
-        /* open call already completed */
-        binder_nfc_adapter_open_done(self);
     } else {
-        GDEBUG("Waiting for open to complete");
-    }
-}
-
-static
-void
-binder_nfc_adapter_open_cancel(
-    BinderNfcAdapter* self)
-{
-    binder_nfc_adapter_close(self);
-}
-
-static
-void
-binder_nfc_adapter_open_complete(
-    BinderNfcApi* api,
-    gboolean success,
-    void* user_data)
-{
-    BinderNfcAdapter* self = THIS(user_data);
-
-    GASSERT(self->pending_tx);
-    self->pending_tx = 0;
-    if (self->need_power) {
-        if (success) {
-            if (self->open_cplt) {
-                GDEBUG("Waiting for OPEN_CPLT");
-            } else {
-                binder_nfc_adapter_open_done(self);
-            }
-        } else {
-            GWARN("Power on error");
-            self->open_cplt = NULL;
-            binder_nfc_adapter_set_power(self, FALSE);
-        }
-    } else {
-        GDEBUG("Opps, we don't need the power anymore");
-        if (self->open_cplt) {
-            self->open_cplt = binder_nfc_adapter_open_cancel;
-        } else {
-            binder_nfc_adapter_close(self);
-        }
-    }
-}
-
-static
-gboolean
-binder_nfc_adapter_open(
-    BinderNfcAdapter* self)
-{
-    GDEBUG("Opening adapter");
-    self->core_initialized = FALSE;
-    self->open_cplt = binder_nfc_adapter_open_cplt;
-    self->pending_tx = binder_nfc_api_open(self->api,
-        binder_nfc_adapter_open_complete, NULL, self);
-    return (self->pending_tx != 0);
-}
-
-static
-void
-binder_nfc_adapter_reopen_cplt(
-    BinderNfcAdapter* self)
-{
-    GASSERT(!self->pending_tx);
-    self->pending_tx = binder_nfc_adapter_open(self);
-}
-
-static
-void
-binder_nfc_adapter_close_done(
-    BinderNfcAdapter* self)
-{
-    GDEBUG("Power off");
-    binder_nfc_adapter_set_power(self, FALSE);
-}
-
-static
-void
-binder_nfc_adapter_close_cplt(
-    BinderNfcAdapter* self)
-{
-    if (!self->pending_tx) {
-        /* close call already completed */
-        binder_nfc_adapter_close_done(self);
-    } else {
-        GDEBUG("Waiting for close to complete");
-    }
-}
-
-static
-void
-binder_nfc_adapter_close_complete(
-    BinderNfcApi* api,
-    gboolean success,
-    void* user_data)
-{
-    BinderNfcAdapter* self = THIS(user_data);
-
-    GASSERT(self->pending_tx);
-    GASSERT(self->power_on);
-
-    self->pending_tx = 0;
-    if (self->need_power) {
-        /* Reopen the adapter */
-        GDEBUG("Opps, we need the power");
-        if (self->close_cplt) {
-            self->close_cplt = binder_nfc_adapter_reopen_cplt;
-        } else {
-            self->pending_tx = binder_nfc_adapter_open(self);
-        }
-    } else {
-        if (success) {
-            /*
-             * Don't wait for CLOSE_CPLT, it may never come. In those cases
-             * when it does come, it usually comes before completion of the
-             * close() call.
-             */
-            self->close_cplt = NULL;
-            binder_nfc_adapter_close_done(self);
-        } else {
-            GWARN("Power off error");
-            self->close_cplt = NULL;
-            binder_nfc_adapter_close_done(self);
-        }
-    }
-}
-
-static
-gboolean
-binder_nfc_adapter_close(
-    BinderNfcAdapter* self)
-{
-    NciCore* nci = self->adapter.nci;
-
-    /* Should never be > NCI_RFST_IDLE but let's check >= just in case */
-    if (nci->current_state >= NCI_RFST_IDLE) {
         /*
-         * Make sure that state machine isn't going to continue
-         * transition to RFST_DISCOVERY while we are closing the
-         * adapter.
+         * Don't clear power_switch_pending if the current power state
+         * doesn't match the expected one.
          */
-        nci_core_set_state(nci, NCI_RFST_IDLE);
+        was_requested = FALSE;
     }
 
-    GDEBUG("Closing adapter");
-    GASSERT(!self->pending_tx);
-    self->close_cplt = binder_nfc_adapter_close_cplt;
-    self->pending_tx = binder_nfc_api_close(self->api,
-        binder_nfc_adapter_close_complete, NULL, self);
-    return (self->pending_tx != 0);
-}
-
-static
-void
-binder_nfc_adapter_power_check(
-    BinderNfcAdapter* self)
-{
-    if (self->power_on && !self->need_power && !self->pending_tx) {
-        if (binder_nfc_adapter_can_close(self)) {
-            binder_nfc_adapter_close(self);
-        }
+    if (on && !was_on && !self->power_switch_pending) {
+        nci_core_restart(nci);
     }
-}
 
-static
-void
-binder_nfc_adapter_prediscover_complete(
-    BinderNfcApi* api,
-    gboolean ok,
-    void* user_data)
-{
-    BinderNfcAdapter* self = THIS(user_data);
-    NciCore* nci = self->adapter.nci;
-
-    GDEBUG("PREDISCOVER %s", ok ? "ok" : "failed (that's ok)");
-    self->pending_tx = 0;
-    nci_core_set_state(nci, NCI_RFST_DISCOVERY);
-    binder_nfc_adapter_state_check(self);
-}
-
-static
-void
-binder_nfc_adapter_core_initialized_complete(
-    BinderNfcApi* api,
-    gboolean ok,
-    void* user_data)
-{
-    BinderNfcAdapter* self = THIS(user_data);
-
-    GDEBUG("CORE_INITIALIZED %s", ok ? "ok" : "failed (that's ok)");
-    self->pending_tx = 0;
-    binder_nfc_adapter_state_check(self);
-}
-
-static
-void
-binder_nfc_adapter_nci_check(
-    BinderNfcAdapter* self)
-{
-    NciCore* nci = self->adapter.nci;
-
-    if (self->power_on && self->need_power && !self->pending_tx) {
-        if (nci->current_state == NCI_RFST_IDLE &&
-            nci->next_state == NCI_RFST_IDLE) {
-            if (!self->core_initialized) {
-                self->core_initialized = TRUE;
-                self->pending_tx = binder_nfc_api_core_initialized(self->api,
-                    binder_nfc_adapter_core_initialized_complete, NULL, self);
-            } else {
-                /* This includes both first time initialization and the case
-                 * when NCI state machine has switched to IDLE by itself. */
-                self->pending_tx = binder_nfc_api_prediscover(self->api,
-                    binder_nfc_adapter_prediscover_complete, NULL, self);
-            }
-        }
+    if (on != was_on || was_requested) {
+        /*
+         * If needed, NciAdapter (the base class) will push the NCI state
+         * machine towards NCI_RFST_DISCOVERY.
+         */
+        GDEBUG("Power %s%s", on ? "on" : "off",
+            was_requested ? "" : " (spontaneously)");
+        nfc_adapter_power_notify(NFC_ADAPTER(self), on, was_requested);
     }
-}
-
-static
-void
-binder_nfc_adapter_state_check(
-    BinderNfcAdapter* self)
-{
-    binder_nfc_adapter_nci_check(self);
-    binder_nfc_adapter_power_check(self);
 }
 
 static
@@ -501,7 +811,64 @@ binder_nfc_adapter_death(
     GBinderRemoteObject* remote,
     void* self)
 {
-    g_signal_emit(THIS(self), binder_nfc_adapter_signals[SIGNAL_DEATH], 0);
+    g_signal_emit(THIS(self), binder_nfc_adapter_signals
+        [SIGNAL_DEATH], 0);
+}
+
+static
+void
+binder_nfc_adapter_nci_state_changed(
+    NciCore* nci,
+    void* user_data)
+{
+    BinderNfcAdapter* self = THIS(user_data);
+
+    if (nci->current_state == NCI_STATE_ERROR &&
+        nci->next_state == NCI_STATE_ERROR &&
+        !nci->busy) {
+        /* NCI state machine is sitting in the ERROR state */
+        binder_nfc_adapter_request_power_cycle(self);
+        binder_nfc_adapter_opq_clear(self);
+        if (self->op) {
+            binder_nfc_adapter_op_free(self->op);
+            self->op = NULL;
+        }
+        g_queue_push_tail(&self->opq, binder_nfc_adapter_close_op_new(self));
+    }
+    /* Kick the op queue */
+    binder_nfc_adapter_start_next_op(self);
+}
+
+static
+void
+binder_nfc_adapter_nci_initialized(
+    NciCore* nci,
+    NciCorePause* pause,
+    GBytes* core_init_rsp, /* Includes the NCI packet header */
+    void* user_data)
+{
+    BinderNfcAdapter* self = THIS(user_data);
+
+    /*
+     * Push it to the head of the queue, in front of close() if it's there */
+    g_queue_push_head(&self->opq,
+        binder_nfc_adapter_core_initialized_op_new(self, pause, core_init_rsp));
+    binder_nfc_adapter_start_next_op(self);
+}
+
+static
+void
+binder_nfc_adapter_nci_prediscover(
+    NciCore* nci,
+    NciCorePause* pause,
+    void* user_data)
+{
+    BinderNfcAdapter* self = THIS(user_data);
+
+    /* Push it to the head of the queue, in front of close() if it's there */
+    g_queue_push_head(&self->opq,
+        binder_nfc_adapter_prediscover_op_new(self, pause));
+    binder_nfc_adapter_start_next_op(self);
 }
 
 /*==========================================================================*
@@ -519,6 +886,8 @@ binder_nfc_adapter_new(
         BINDER_NFC_EVENT_ANY, binder_nfc_adapter_handle_event, self);
     self->data_id = binder_nfc_api_add_data_handler(api,
         binder_nfc_adapter_handle_data, self);
+    self->death_id = gbinder_remote_object_add_death_handler(api->remote,
+        binder_nfc_adapter_death, self);
     return NFC_ADAPTER(self);
 }
 
@@ -528,39 +897,12 @@ binder_nfc_adapter_add_death_handler(
     NfcAdapterFunc fn,
     void* data)
 {
-    if (G_LIKELY(adapter) && G_LIKELY(fn)) {
-        BinderNfcAdapter* self = THIS(adapter);
-
-        if (!self->death_id) {
-            self->death_id = gbinder_remote_object_add_death_handler
-                (self->api->remote, binder_nfc_adapter_death, self);
-        }
-        return g_signal_connect(self, SIGNAL_DEATH_NAME, G_CALLBACK(fn), data);
-    }
-    return 0;
+    return g_signal_connect(adapter, SIGNAL_DEATH_NAME, G_CALLBACK(fn), data);
 }
 
 /*==========================================================================*
  * Methods
  *==========================================================================*/
-
-static
-void
-binder_nfc_adapter_current_state_changed(
-    NciAdapter* adapter)
-{
-    NCI_ADAPTER_CLASS(PARENT_CLASS)->current_state_changed(adapter);
-    binder_nfc_adapter_state_check(THIS(adapter));
-}
-
-static
-void
-binder_nfc_adapter_next_state_changed(
-    NciAdapter* adapter)
-{
-    NCI_ADAPTER_CLASS(PARENT_CLASS)->next_state_changed(adapter);
-    binder_nfc_adapter_state_check(THIS(adapter));
-}
 
 static
 gboolean
@@ -569,37 +911,15 @@ binder_nfc_adapter_submit_power_request(
     gboolean on)
 {
     BinderNfcAdapter* self = THIS(adapter);
-    NciCore* nci = self->adapter.nci;
 
+    GDEBUG("Request to power %s", on ? "on" : "off");
     self->need_power = on;
-    if (self->pending_tx) {
-        GDEBUG("Waiting for pending call to complete");
-        self->power_switch_pending = TRUE;
-    } else if (on) {
-        if (self->power_on) {
-            GDEBUG("Adapter already opened");
-            nci_core_set_state(nci, NCI_RFST_IDLE);
-            /* Power stays on, we are done */
-        } else {
-            self->power_switch_pending = binder_nfc_adapter_open(self);
-        }
-    } else {
-        if (self->power_on) {
-            if (binder_nfc_adapter_can_close(self)) {
-                self->power_switch_pending = binder_nfc_adapter_close(self);
-            } else {
-                GDEBUG("Waiting for NCI state machine to become idle");
-                nci_core_set_state(nci, NCI_RFST_IDLE);
-                self->power_switch_pending =
-                    (nci->current_state != NCI_RFST_IDLE &&
-                    nci->next_state == NCI_RFST_IDLE);
-            }
-        } else {
-            GDEBUG("Adapter already closed");
-            /* Power stays off, we are done */
-        }
-    }
-    return self->power_switch_pending;
+    self->power_switch_pending = TRUE;
+    g_queue_push_tail(&self->opq, on ?
+         binder_nfc_adapter_open_op_new(self) :
+         binder_nfc_adapter_close_op_new(self));
+    binder_nfc_adapter_start_next_op(self);
+    return TRUE;
 }
 
 static
@@ -761,8 +1081,33 @@ binder_nfc_adapter_init(
         .cancel_write = binder_nfc_adapter_hal_io_cancel_write
     };
 
+    NciCore* nci;
+
+    /* Do a power cycle at startup */
+    self->need_power_cycle = TRUE;
     self->hal_io.fn = &hal_io_functions;
-    nci_adapter_init_base(&self->adapter, &self->hal_io);
+    g_queue_init(&self->opq);
+    nci_adapter_init_base(&self->parent, &self->hal_io);
+
+    /* nci_adapter_init_base() creates the NciCore */
+    nci = self->parent.nci;
+    GASSERT(nci);
+
+    self->nci_core_event_id[CORE_EVENT_CURRENT_STATE] =
+        nci_core_add_current_state_changed_handler(nci,
+            binder_nfc_adapter_nci_state_changed, self);
+    self->nci_core_event_id[CORE_EVENT_NEXT_STATE] =
+        nci_core_add_next_state_changed_handler(nci,
+            binder_nfc_adapter_nci_state_changed, self);
+    self->nci_core_event_id[CORE_EVENT_BUSY] =
+        nci_core_add_busy_changed_handler(nci,
+            binder_nfc_adapter_nci_state_changed, self);
+    self->nci_core_event_id[CORE_EVENT_INITIALIZED] =
+        nci_core_add_initialized_handler(nci,
+            binder_nfc_adapter_nci_initialized, self);
+    self->nci_core_event_id[CORE_EVENT_PREDISCOVER] =
+        nci_core_add_prediscover_handler(nci,
+            binder_nfc_adapter_nci_prediscover, self);
 }
 
 static
@@ -773,9 +1118,12 @@ binder_nfc_adapter_finalize(
     BinderNfcAdapter* self = THIS(object);
     BinderNfcApi* api = self->api;
 
+    binder_nfc_adapter_op_free(self->op);
+    binder_nfc_adapter_opq_clear(self);
+    nci_core_remove_all_handlers(self->parent.nci, self->nci_core_event_id);
+    nci_adapter_finalize_core(&self->parent);
     gbinder_remote_object_remove_handler(api->remote, self->death_id);
     gbinder_client_cancel(api->client, self->nci_write_id);
-    gbinder_client_cancel(api->client, self->pending_tx);
     g_signal_handler_disconnect(api, self->event_id);
     g_signal_handler_disconnect(api, self->data_id);
     g_object_unref(api);
@@ -790,8 +1138,6 @@ binder_nfc_adapter_class_init(
     GObjectClass* object_class = G_OBJECT_CLASS(klass);
     NfcAdapterClass* nfc_adapter_class = NFC_ADAPTER_CLASS(klass);
 
-    klass->current_state_changed = binder_nfc_adapter_current_state_changed;
-    klass->next_state_changed = binder_nfc_adapter_next_state_changed;
     nfc_adapter_class->submit_power_request =
         binder_nfc_adapter_submit_power_request;
     nfc_adapter_class->cancel_power_request =
