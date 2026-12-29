@@ -1,0 +1,426 @@
+/*
+ * SPDX-FileCopyrightText: 2026 Jolla Mobile Ltd
+ * SPDX-License-Identifier: BSD-3-Clause
+ */
+
+#define GLOG_MODULE_NAME GBINDER_LOG_MODULE
+
+#include "test_gbinder.h"
+
+#include <gutil_log.h>
+#include <gutil_misc.h>
+
+#include <stdlib.h>
+
+typedef struct test_gbinder_client_tx {
+    GBinderClient* client;
+    guint32 code;
+    guint32 flags;
+    GBinderLocalRequest* req;
+    gboolean handled;
+    guint id;
+    int status;
+    GBinderRemoteReply* reply;
+    GBinderClientReplyFunc complete;
+    GDestroyNotify destroy;
+    void* user_data;
+} TestGBinderClientTx;
+
+typedef struct test_gbinder_client_iface_range {
+    char* iface;
+    GBytes* header;
+    guint32 last_code;
+} TestGBinderClientIfaceRange;
+
+struct gbinder_client {
+    guint32 refcount;
+    int tx_fail_count;
+    GBinderRemoteObject* remote;
+    TestGBinderClientIfaceRange* ranges;
+    guint nr;
+};
+
+GLOG_MODULE_DEFINE("test-gbinder");
+
+int test_gbinder_client_tx_fail_count = 0;
+
+static
+void
+test_gbinder_client_free(
+    GBinderClient* self)
+{
+    guint i;
+
+    for (i = 0; i < self->nr; i++) {
+        TestGBinderClientIfaceRange* r = self->ranges + i;
+
+        g_bytes_unref(r->header);
+        g_free(r->iface);
+    }
+    g_free(self->ranges);
+    gbinder_remote_object_unref(self->remote);
+    g_free(self);
+}
+
+static
+void
+test_gbinder_client_init_range(
+    TestGBinderClientIfaceRange* r,
+    const GBinderClientIfaceInfo* info)
+{
+    r->header = g_bytes_new(info->iface, strlen(info->iface));
+    r->iface = g_strdup(info->iface);
+    r->last_code = info->last_code;
+}
+
+static
+int
+test_gbinder_client_sort_ranges(
+    const void* p1,
+    const void* p2)
+{
+    const TestGBinderClientIfaceRange* r1 = p1;
+    const TestGBinderClientIfaceRange* r2 = p2;
+
+    return (r1->last_code < r2->last_code) ? (-1) :
+        (r1->last_code > r2->last_code) ? 1 : 0;
+}
+
+static
+const TestGBinderClientIfaceRange*
+test_gbinder_client_find_range(
+    GBinderClient* self,
+    guint32 code)
+{
+    guint i;
+
+    for (i = 0; i < self->nr; i++) {
+        const TestGBinderClientIfaceRange* r = self->ranges + i;
+
+        if (r->last_code >= code) {
+            return r;
+        }
+    }
+    return NULL;
+}
+
+static
+GBinderRemoteReply*
+test_gbinder_client_transact(
+    GBinderClient* self,
+    guint32 code,
+    guint32 flags,
+    GBinderLocalRequest* req,
+    int* status)
+{
+    GBinderLocalObject* obj = test_gbinder_remote_object_to_local(self->remote);
+    GBinderRemoteRequest* remote_req = test_gbinder_remote_request_new(req);
+    GBinderLocalReply* reply = test_gbinder_local_object_handle_tx(obj,
+        remote_req, code, flags, status);
+    GBinderRemoteReply* remote_reply = test_gbinder_remote_reply_new(reply);
+
+    gbinder_remote_request_unref(remote_req);
+    gbinder_local_reply_unref(reply);
+    return remote_reply;
+}
+
+static
+GBinderRemoteReply*
+test_gbinder_client_transact_sync(
+    GBinderClient* self,
+    guint32 code,
+    guint32 flags,
+    GBinderLocalRequest* req,
+    int* status)
+{
+    GBinderRemoteReply* reply = NULL;
+
+    if (self) {
+        GBinderRemoteObject* obj = self->remote;
+
+        if (!gbinder_remote_object_is_dead(obj)) {
+            GBinderLocalRequest* tmp = NULL;
+
+            if (!req) {
+                const TestGBinderClientIfaceRange* r =
+                    test_gbinder_client_find_range(self, code);
+
+                if (r) {
+                    req = tmp = test_gbinder_local_request_new(r->iface);
+                }
+            }
+            if (req) {
+                reply = test_gbinder_client_transact(self, code, flags, req,
+                    status);
+            }
+            gbinder_local_request_unref(tmp);
+        } else {
+            GDEBUG("Refusing to perform transaction with a dead object");
+        }
+    }
+    return reply;
+}
+
+static
+gboolean
+test_gbinder_client_tx_handle(
+    gpointer data)
+{
+    TestGBinderClientTx* tx = data;
+
+    if (tx->handled) {
+        if (tx->complete) {
+            tx->complete(tx->client, tx->reply, tx->status, tx->user_data);
+        }
+        return G_SOURCE_REMOVE;
+    } else {
+        /*
+         * Lower the priority of our source so that transactions submitted
+         * by the handler get processed before we invoke the completion
+         * callback.
+         */
+        g_source_set_priority(g_main_context_find_source_by_id(NULL, tx->id),
+            G_PRIORITY_HIGH_IDLE);
+        tx->reply = test_gbinder_client_transact(tx->client, tx->code,
+            tx->flags, tx->req, &tx->status);
+        tx->handled = TRUE;
+        return G_SOURCE_CONTINUE;
+    }
+}
+
+static
+void
+test_gbinder_client_tx_destroy(
+    gpointer data)
+{
+    TestGBinderClientTx* tx = data;
+
+    if (tx->destroy) {
+        tx->destroy(tx->user_data);
+    }
+    gbinder_local_request_unref(tx->req);
+    gbinder_remote_reply_unref(tx->reply);
+    gbinder_client_unref(tx->client);
+    g_free(tx);
+}
+
+/*==========================================================================*
+ * Internal API
+ *==========================================================================*/
+
+void
+test_gbinder_client_set_tx_fail_count(
+    GBinderClient* self,
+    int count)
+{
+    self->tx_fail_count = count;
+}
+
+/*==========================================================================*
+ * libgbinder API
+ *==========================================================================*/
+
+GBinderClient*
+gbinder_client_new(
+    GBinderRemoteObject* remote,
+    const char* iface)
+{
+    GBinderClientIfaceInfo info;
+
+    info.iface = iface;
+    info.last_code = UINT_MAX;
+    return gbinder_client_new2(remote, &info, 1);
+}
+
+GBinderClient*
+gbinder_client_new2(
+    GBinderRemoteObject* remote,
+    const GBinderClientIfaceInfo* ifaces,
+    gsize count)
+{
+    if (remote) {
+        GBinderClient* self = g_new0(GBinderClient, 1);
+
+        g_atomic_int_set(&self->refcount, 1);
+        self->remote = gbinder_remote_object_ref(remote);
+        if (count > 0) {
+            gsize i;
+
+            self->nr = count;
+            self->ranges = g_new(TestGBinderClientIfaceRange, self->nr);
+            for (i = 0; i < count; i++) {
+               test_gbinder_client_init_range(self->ranges + i, ifaces + i);
+            }
+            qsort(self->ranges, count, sizeof(TestGBinderClientIfaceRange),
+                test_gbinder_client_sort_ranges);
+        } else {
+            /* No interface info */
+            self->nr = 1;
+            self->ranges = g_new0(TestGBinderClientIfaceRange, 1);
+            self->ranges[0].last_code = UINT_MAX;
+        }
+        return self;
+    }
+    return NULL;
+}
+
+GBinderClient*
+gbinder_client_ref(
+    GBinderClient* self)
+{
+    if (self) {
+        g_assert_cmpint(self->refcount, > ,0);
+        g_atomic_int_inc(&self->refcount);
+    }
+    return self;
+}
+
+void
+gbinder_client_unref(
+    GBinderClient* self)
+{
+    if (self) {
+        g_assert_cmpint(self->refcount, > ,0);
+        if (g_atomic_int_dec_and_test(&self->refcount)) {
+            test_gbinder_client_free(self);
+        }
+    }
+}
+
+GBytes*
+gbinder_client_rpc_header(
+    GBinderClient* self,
+    guint32 code)
+{
+    if (self) {
+        const TestGBinderClientIfaceRange* r =
+            test_gbinder_client_find_range(self, code);
+
+        if (r) {
+            return r->header;
+        }
+    }
+    return NULL;
+}
+
+GBinderLocalRequest*
+gbinder_client_new_request2(
+    GBinderClient* self,
+    guint32 code)
+{
+    if (self) {
+        const TestGBinderClientIfaceRange* r =
+            test_gbinder_client_find_range(self, code);
+
+        if (r) {
+            return test_gbinder_local_request_new(r->iface);
+        }
+    }
+    return NULL;
+}
+
+GBinderLocalRequest*
+gbinder_client_new_request(
+    GBinderClient* self)
+{
+    if (self) {
+        return test_gbinder_local_request_new(self->ranges->iface);
+    }
+    return NULL;
+}
+
+GBinderRemoteReply*
+gbinder_client_transact_sync_reply(
+    GBinderClient* self,
+    guint32 code,
+    GBinderLocalRequest* req,
+    int* status)
+{
+    return test_gbinder_client_transact_sync(self, code, 0, req, status);
+}
+
+int
+gbinder_client_transact_sync_oneway(
+    GBinderClient* self,
+    guint32 code,
+    GBinderLocalRequest* req)
+{
+    int status = -1;
+
+    g_assert(!test_gbinder_client_transact_sync(self, code,
+        GBINDER_TX_FLAG_ONEWAY, req, &status));
+    return status;
+}
+
+gulong
+gbinder_client_transact(
+    GBinderClient* self,
+    guint32 code,
+    guint32 flags,
+    GBinderLocalRequest* req,
+    GBinderClientReplyFunc complete,
+    GDestroyNotify destroy,
+    void* user_data)
+{
+    gulong id = 0;
+
+    if (self) {
+        GBinderRemoteObject* obj = self->remote;
+
+        if (!gbinder_remote_object_is_dead(obj)) {
+            if (self->tx_fail_count) {
+                if (self->tx_fail_count > 0) {
+                    self->tx_fail_count--;
+                }
+                GDEBUG("Simulating transaction failure");
+            } else {
+                GBinderLocalRequest* tmp = NULL;
+
+                if (!req) {
+                    const TestGBinderClientIfaceRange* r =
+                        test_gbinder_client_find_range(self, code);
+
+                    if (r) {
+                        req = tmp = test_gbinder_local_request_new(r->iface);
+                    }
+                }
+                if (req) {
+                    TestGBinderClientTx* tx = g_new0(TestGBinderClientTx, 1);
+
+                    tx->client = gbinder_client_ref(self);
+                    tx->code = code;
+                    tx->flags = flags;
+                    tx->req = gbinder_local_request_ref(req);
+                    tx->complete = complete;
+                    tx->destroy = destroy;
+                    tx->user_data = user_data;
+                    id = tx->id = g_idle_add_full(G_PRIORITY_DEFAULT,
+                        test_gbinder_client_tx_handle, tx,
+                        test_gbinder_client_tx_destroy);
+                }
+                gbinder_local_request_unref(tmp);
+            }
+        } else {
+            GDEBUG("Refusing to perform transaction with a dead object");
+        }
+    }
+    return id;
+}
+
+void
+gbinder_client_cancel(
+    GBinderClient* self,
+    gulong id)
+{
+    if (id) {
+        g_source_remove((guint)id);
+    }
+}
+
+/*
+ * Local Variables:
+ * mode: C
+ * c-basic-offset: 4
+ * indent-tabs-mode: nil
+ * End:
+ */
